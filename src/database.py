@@ -26,7 +26,7 @@ if not MONGODB_COLLECTION:
     raise ValueError("MONGODB_COLLECTION is missing. Please check your .env file.")
 
 
-# MongoDB Client with SSL certificate fix for macOS / pyenv
+# MongoDB Client with SSL certificate
 client = MongoClient(
     MONGODB_URI,
     tls=True,
