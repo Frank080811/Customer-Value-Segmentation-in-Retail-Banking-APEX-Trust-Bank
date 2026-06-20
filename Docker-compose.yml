@@ -1,0 +1,128 @@
+version: "3.9"
+
+services:
+
+  # ==========================
+  # POSTGRES DATABASE
+  # ==========================
+  postgres:
+    image: postgres:15
+    container_name: postgres_db
+    restart: always
+    environment:
+      POSTGRES_DB: customer_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================
+  # REDIS (STREAMING)
+  # ==========================
+  redis:
+    image: redis:7
+    container_name: redis_cache
+    restart: always
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+
+  # ==========================
+  # ✅ FINAL MLFLOW FIX
+  # ==========================
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    container_name: mlflow_server
+    restart: always
+    ports:
+      - "5000:5000"
+
+    volumes:
+      - mlflow_data:/mlflow
+
+    command: >
+      sh -c "
+      mkdir -p /mlflow &&
+      mlflow server
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --default-artifact-root file:/mlflow/mlruns
+      --host 0.0.0.0
+      --port 5000
+      --workers 1
+      "
+
+    # ❌ REMOVE MEMORY LIMIT (IMPORTANT)
+    # deploy: REMOVED
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000')"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # ==========================
+  # FASTAPI SERVICE
+  # ==========================
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: segmentation_api
+    restart: always
+    ports:
+      - "8000:8000"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      mlflow:
+        condition: service_started   # ✅ NOT health (important fix)
+
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/customer_db
+      REDIS_HOST: redis
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data
+
+    stop_grace_period: 10s
+
+  # ==========================
+  # STREAMLIT DASHBOARD
+  # ==========================
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile.streamlit
+    container_name: segmentation_dashboard
+    restart: always
+    ports:
+      - "8501:8501"
+
+    depends_on:
+      - api
+
+    environment:
+      API_URL: http://api:8000
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+
+    stop_grace_period: 10s
+
+
+# ==========================
+# VOLUMES
+# ==========================
+volumes:
+  postgres_data:
+  mlflow_data:

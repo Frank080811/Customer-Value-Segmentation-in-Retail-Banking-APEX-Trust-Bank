@@ -1,70 +1,53 @@
 # ==========================================
-# Data Science, Analytics & Statistical
+# Core Data Science (LIGHT + STABLE)
 # ==========================================
-pandas
-numpy
-scipy
-statsmodels
-hdbscan
+numpy==1.26.4
+pandas==2.2.2
+scikit-learn==1.8.0
 
 # ==========================================
-# Database & SQL
+# Clustering (REMOVED - BUILD BREAKER)
 # ==========================================
-sqlalchemy
-sqlite-utils
-pymongo
-certifi
+# hdbscan REMOVED (causes Docker build failure)
+
 # ==========================================
-# Machine Learning
+# Database
 # ==========================================
-scikit-learn
+psycopg2-binary==2.9.9
+sqlalchemy==2.0.30
+
+# ==========================================
+# API
+# ==========================================
+fastapi==0.111.0
+uvicorn[standard]==0.30.0
+
+# ==========================================
+# Dashboard
+# ==========================================
+streamlit==1.35.0
+streamlit-option-menu==0.3.13
+streamlit-autorefresh==1.0.1
 
 # ==========================================
 # Visualization
 # ==========================================
-matplotlib
-plotly
+plotly==5.22.0
 
 # ==========================================
-# Dashboard Development
+# ML Tracking (LIGHT VERSION)
 # ==========================================
-streamlit-option-menu
+mlflow-skinny==2.14.1
 
 # ==========================================
-# API Development
+# Utilities
 # ==========================================
-fastapi
-uvicorn
-gunicorn
+joblib==1.4.2
+python-dotenv==1.0.1
+pydantic==2.7.4
+loguru==0.7.2
 
 # ==========================================
-# ML Flow Experiment Tracking
+# Streaming
 # ==========================================
-mlflow
-joblib
-
-# ==========================================
-# Enviroment Variable
-# ==========================================
-python-dotenv
-
-
-# ==========================================
-# Data Validation
-# ==========================================
-pydantic
-great-expectations
-
-# ==========================================
-# Jupyter Notebook Environment
-# ==========================================
-Notebook
-ipykernel
-
-# ==========================================
-# Others
-# ==========================================
-pytest
-loguru
-prometheus-client
-shap
+redis==5.0.4
