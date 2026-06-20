@@ -143,6 +143,12 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+__pycache__/
+*.pem
+mlruns/
+*.pkl
+data/
+
 
 # Spyder project settings
 .spyderproject
