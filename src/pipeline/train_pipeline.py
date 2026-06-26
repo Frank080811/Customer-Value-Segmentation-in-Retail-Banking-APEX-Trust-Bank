@@ -2,10 +2,10 @@ import joblib
 import logging
 import mlflow
 import os
-import tempfile
 import numpy as np
 
 from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score
 
 from src.data.data_loader import load_data
@@ -14,12 +14,10 @@ from src.data.preprocessing import preprocess
 from src.utils.mlflow_config import configure_mlflow
 from src.features.feature_engineering import (
     build_features,
-    log_transform,
     select_features,
 )
 from src.features.rfm import compute_rfm
 from src.models.clustering import train_kmeans, train_hdbscan
-
 
 from src.config.settings import (
     MODEL_PATH,
@@ -31,163 +29,213 @@ logging.basicConfig(level=logging.INFO)
 
 
 # ==========================================
-# SAFE SILHOUETTE (FOR LARGE DATASETS)
+# SAFE SILHOUETTE
 # ==========================================
 def safe_silhouette(X, labels, sample_size=10000):
+
     try:
+        if len(set(labels)) <= 1:
+            return -1
+
         if len(X) > sample_size:
             idx = np.random.choice(len(X), sample_size, replace=False)
             return silhouette_score(X[idx], labels[idx])
+
         return silhouette_score(X, labels)
-    except Exception:
+
+    except Exception as e:
+        logging.warning(f"Silhouette failed: {e}")
         return -1
 
 
+# ==========================================
+# 🔥 SMART CLUSTER LABELING
+# ==========================================
+def label_clusters(df):
+
+    summary = df.groupby("cluster").agg({
+        "total_transaction_amount": "mean",
+        "transaction_frequency": "mean",
+        "recency_days": "mean"
+    }).reset_index()
+
+    summary["score"] = (
+        0.5 * (summary["total_transaction_amount"] / summary["total_transaction_amount"].max()) +
+        0.3 * (summary["transaction_frequency"] / summary["transaction_frequency"].max()) +
+        0.2 * (1 - summary["recency_days"] / summary["recency_days"].max())
+    )
+
+    summary = summary.sort_values(by="score", ascending=False).reset_index(drop=True)
+
+    labels = {}
+    n = len(summary)
+
+    for i, row in summary.iterrows():
+
+        cluster = int(row["cluster"])
+
+        if i == 0:
+            labels[cluster] = "High Value Customers"
+
+        elif i <= n * 0.3:
+            labels[cluster] = "Loyal Customers"
+
+        elif i >= n * 0.8:
+            labels[cluster] = "Inactive Customers"
+
+        else:
+            labels[cluster] = "Low Value Customers"
+
+    logging.info(f"🔥 FINAL Balanced Cluster labeling: {labels}")
+
+    return labels
+
+# ==========================================
+# MAIN PIPELINE
+# ==========================================
 def run_pipeline(retrain: bool = True):
 
     try:
         logging.info("🚀 Starting training pipeline")
 
-        # ==========================================
-        # MLFLOW SETUP
-        # ==========================================
-        configure_mlflow()
+        use_mlflow = False
 
-        with mlflow.start_run():
+        if use_mlflow:
+            configure_mlflow()
+            mlflow.start_run()
 
-            # ==========================================
-            # Load Data
-            # ==========================================
-            df = load_data(source="mongo")
-            logging.info(f"Data loaded: {df.shape}")
+        # ==========================
+        # LOAD DATA
+        # ==========================
+        df = load_data(source="mongo")
+        logging.info(f"Data loaded: {df.shape}")
 
-            # ==========================================
-            # Preprocess
-            # ==========================================
-            df = preprocess(df)
+        if df.empty:
+            raise ValueError("Dataset is empty")
 
-            # ==========================================
-            # Feature Engineering
-            # ==========================================
-            customer_df = build_features(df)
+        # ==========================
+        # PREPROCESS
+        # ==========================
+        df = preprocess(df)
 
-            # ==========================================
-            # Transform
-            # ==========================================
-            customer_df = log_transform(customer_df)
+        # ==========================
+        # FEATURE ENGINEERING
+        # ==========================
+        customer_df = build_features(df)
 
-            # ==========================================
-            # Select Features
-            # ==========================================
-            X = select_features(customer_df)
+        # ==========================
+        # SELECT FEATURES
+        # ==========================
+        X = select_features(customer_df)
 
-            # ==========================================
-            # Scaling
-            # ==========================================
-            scaler = StandardScaler()
-            X_scaled = scaler.fit_transform(X)
+        logging.info(f"Features used: {list(X.columns)}")
 
-            # ==========================================
-            # Train Models
-            # ==========================================
-            logging.info("Training KMeans...")
-            kmeans_model, kmeans_labels, _ = train_kmeans(X_scaled)
+        # ==========================
+        # SCALE
+        # ==========================
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X)
 
-            logging.info("Training HDBSCAN...")
-            hdbscan_model, hdbscan_labels, _ = train_hdbscan(X_scaled)
+        # store feature order
+        scaler.feature_names_in_ = np.array(X.columns)
 
-            # ==========================================
-            # Evaluate Models (SAFE)
-            # ==========================================
-            kmeans_score = safe_silhouette(X_scaled, kmeans_labels)
-            hdbscan_score = safe_silhouette(X_scaled, hdbscan_labels)
+        # ==========================
+        # 🔥 PCA
+        # ==========================
+        pca = PCA(n_components=0.95, random_state=42)
+        X_reduced = pca.fit_transform(X_scaled)
 
-            # ==========================================
-            # Model Selection
-            # ==========================================
-            if hdbscan_score > kmeans_score:
-                model = hdbscan_model
-                labels = hdbscan_labels
-                score = hdbscan_score
-                model_name = "HDBSCAN"
-            else:
-                model = kmeans_model
-                labels = kmeans_labels
-                score = kmeans_score
-                model_name = "KMeans"
+        logging.info(f"PCA reduced dimensions: {X_reduced.shape[1]}")
 
-            logging.info(f"Selected Model: {model_name}")
+        # ==========================
+        # TRAIN MODELS
+        # ==========================
+        logging.info("Training KMeans...")
+        kmeans_model, kmeans_labels, _ = train_kmeans(X_reduced)
 
-            customer_df["cluster"] = labels
+        logging.info("Training HDBSCAN...")
+        hdbscan_model, hdbscan_labels, _ = train_hdbscan(X_reduced)
 
-            # ==========================================
-            # RFM Segmentation
-            # ==========================================
-            rfm_df = compute_rfm(customer_df)
-            customer_df = customer_df.merge(rfm_df, on="CustomerID", how="left")
+        # ==========================
+        # EVALUATE
+        # ==========================
+        kmeans_score = safe_silhouette(X_reduced, kmeans_labels)
+        hdbscan_score = safe_silhouette(X_reduced, hdbscan_labels)
 
-            # ==========================================
-            # Business Labels
-            # ==========================================
-            cluster_map = {
-                0: "Dormant High Spenders",
-                1: "Loyal Low Value",
-                2: "High Value Customers",
-                3: "Inactive Customers",
-            }
+        logging.info(f"KMeans Score: {kmeans_score}")
+        logging.info(f"HDBSCAN Score: {hdbscan_score}")
 
-            customer_df["segment"] = customer_df["cluster"].map(cluster_map)
+        # ==========================
+        # SELECT BEST MODEL
+        # ==========================
+        if hdbscan_score > kmeans_score:
+            model = hdbscan_model
+            labels = hdbscan_labels
+            score = hdbscan_score
+            model_name = "HDBSCAN"
+        else:
+            model = kmeans_model
+            labels = kmeans_labels
+            score = kmeans_score
+            model_name = "KMeans"
 
-            # ==========================================
-            # Ensure directories exist
-            # ==========================================
-            os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
-            os.makedirs(os.path.dirname(SCALER_PATH), exist_ok=True)
-            os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
+        logging.info(f"✅ Selected Model: {model_name}")
 
-            # ==========================================
-            # Save locally
-            # ==========================================
-            joblib.dump(model, MODEL_PATH)
-            joblib.dump(scaler, SCALER_PATH)
-            customer_df.to_csv(OUTPUT_PATH, index=False)
+        customer_df["cluster"] = labels
 
-            # ==========================================
-            # Save locally
-            # ==========================================
+        # ==========================
+        # 🔥 SMART SEGMENT LABELING
+        # ==========================
+        cluster_map = label_clusters(customer_df)
+        customer_df["segment"] = customer_df["cluster"].map(cluster_map)
+
+        # ==========================
+        # RFM ANALYSIS
+        # ==========================
+        rfm_df = compute_rfm(customer_df)
+        customer_df = customer_df.merge(rfm_df, on="CustomerID", how="left")
+
+        # ==========================
+        # SAVE ARTIFACTS
+        # ==========================
+        os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+        os.makedirs(os.path.dirname(SCALER_PATH), exist_ok=True)
+        os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
+
+        joblib.dump({
+            "model": model,
+            "scaler": scaler,
+            "pca": pca,
+            "features": list(X.columns)
+        }, MODEL_PATH)
+
+        customer_df.to_csv(OUTPUT_PATH, index=False)
+
+        # ==========================
+        # SAVE TO POSTGRES 
+        # ==========================
+        try:
             customer_df.to_sql(
                 "customer_segments",
                 engine,
                 if_exists="replace",
                 index=False
             )
+            logging.info("✅ Saved to PostgreSQL")
+        except Exception as db_error:
+            logging.warning(f"⚠️ DB write skipped: {db_error}")
 
-            # ==========================================
-            # MLflow Logging
-            # ==========================================
+        # ==========================
+        # MLFLOW LOGGING
+        # ==========================
+        if use_mlflow:
             mlflow.log_param("model_type", model_name)
             mlflow.log_metric("silhouette_score", score)
+            mlflow.end_run()
 
-            if model_name == "KMeans":
-                mlflow.log_param("n_clusters", model.n_clusters)
-
-            # ==========================================
-            # ARTIFACT LOGGING
-            # ==========================================
-            try:
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    model_file = os.path.join(tmp_dir, "model.pkl")
-                    joblib.dump(model, model_file)
-                    mlflow.log_artifact(model_file, artifact_path="model")
-
-                mlflow.log_artifact(SCALER_PATH, artifact_path="scaler")
-
-            except Exception as artifact_error:
-                logging.warning(f"⚠️ Artifact logging skipped: {artifact_error}")
-
-            logging.info(
-                f"✅ Pipeline complete | Model: {model_name} | Score: {score}"
-            )
+        logging.info(
+            f"✅ Pipeline complete | Model: {model_name} | Score: {score}"
+        )
 
     except Exception as e:
         logging.error(f"❌ Pipeline failed: {str(e)}")

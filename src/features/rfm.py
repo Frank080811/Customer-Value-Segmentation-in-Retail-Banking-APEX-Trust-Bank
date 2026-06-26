@@ -16,10 +16,29 @@ def compute_rfm(df):
         "total_transaction_amount": "Monetary"
     }, inplace=True)
 
-    # RFM scoring
-    rfm["R_Score"] = pd.qcut(rfm["Recency"].rank(method="first"), 5, labels=[5,4,3,2,1])
-    rfm["F_Score"] = pd.qcut(rfm["Frequency"].rank(method="first"), 5, labels=[1,2,3,4,5])
-    rfm["M_Score"] = pd.qcut(rfm["Monetary"].rank(method="first"), 5, labels=[1,2,3,4,5])
+    # ==========================
+    # ROBUST SCORING (FIX EDGE CASES)
+    # ==========================
+    rfm["R_Score"] = pd.qcut(
+        rfm["Recency"].rank(method="first"),
+        5,
+        labels=[5, 4, 3, 2, 1],
+        duplicates="drop"
+    )
+
+    rfm["F_Score"] = pd.qcut(
+        rfm["Frequency"].rank(method="first"),
+        5,
+        labels=[1, 2, 3, 4, 5],
+        duplicates="drop"
+    )
+
+    rfm["M_Score"] = pd.qcut(
+        rfm["Monetary"].rank(method="first"),
+        5,
+        labels=[1, 2, 3, 4, 5],
+        duplicates="drop"
+    )
 
     rfm["RFM_Total"] = (
         rfm["R_Score"].astype(int) +

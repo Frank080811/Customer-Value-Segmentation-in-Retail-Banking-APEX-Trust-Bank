@@ -11,7 +11,6 @@ def preprocess(df: pd.DataFrame) -> pd.DataFrame:
     df = df.drop(columns=["_id"], errors="ignore")
     df = df.drop_duplicates()
 
-    # Rename columns to standard format
     df = df.rename(
         columns={
             "TransactionDate": "trxdate",
@@ -32,10 +31,6 @@ def preprocess(df: pd.DataFrame) -> pd.DataFrame:
 def handle_missing(df):
     num_cols = df.select_dtypes(include=["float64", "int64"]).columns
     df[num_cols] = df[num_cols].fillna(df[num_cols].median())
-
-    cat_cols = df.select_dtypes(include=["object"]).columns
-    for col in cat_cols:
-        df[col] = df[col].fillna("Unknown")
 
     return df
 

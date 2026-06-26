@@ -1,6 +1,37 @@
 import hdbscan
+import numpy as np
+import logging
+
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
+
+logging.basicConfig(level=logging.INFO)
+
+
+# ==========================
+# SAFE SILHOUETTE
+# ==========================
+def safe_silhouette(X, labels):
+
+    try:
+        unique_labels = set(labels)
+
+        # ❌ invalid clustering cases
+        if len(unique_labels) <= 1:
+            return -1
+
+        # remove noise for HDBSCAN
+        if -1 in unique_labels:
+            mask = labels != -1
+            if len(set(labels[mask])) <= 1:
+                return -1
+            return silhouette_score(X[mask], labels[mask])
+
+        return silhouette_score(X, labels)
+
+    except Exception as e:
+        logging.warning(f"Silhouette failed: {e}")
+        return -1
 
 
 # ==========================
@@ -12,41 +43,59 @@ def train_kmeans(X):
     best_model = None
     best_labels = None
 
-    for k in range(2, 10):
-        model = KMeans(n_clusters=k, random_state=42, n_init=10)
-        labels = model.fit_predict(X)
+    logging.info("🔍 Searching optimal KMeans clusters...")
 
-        score = silhouette_score(X, labels)
+    for k in range(3, 8): 
 
-        if score > best_score:
-            best_score = score
-            best_model = model
-            best_labels = labels
+        try:
+            model = KMeans(
+                n_clusters=k,
+                random_state=42,
+                n_init=20 
+            )
+
+            labels = model.fit_predict(X)
+
+            score = safe_silhouette(X, labels)
+
+            logging.info(f"KMeans k={k} → score={score}")
+
+            if score > best_score:
+                best_score = score
+                best_model = model
+                best_labels = labels
+
+        except Exception as e:
+            logging.warning(f"KMeans failed for k={k}: {e}")
+
+    logging.info(f"✅ Best KMeans score: {best_score}")
 
     return best_model, best_labels, best_score
 
+
 # ==========================
-# 🔥 HDBSCAN (ADVANCED)
+# HDBSCAN
 # ==========================
 def train_hdbscan(X):
 
-    model = hdbscan.HDBSCAN(
-        min_cluster_size=100,
-        min_samples=20,
-        cluster_selection_epsilon=0.5
-    )
+    logging.info("🔍 Training HDBSCAN...")
 
-    labels = model.fit_predict(X)
+    try:
+        model = hdbscan.HDBSCAN(
+            min_cluster_size=max(50, int(0.01 * len(X))),  # 🔥 adaptive
+            min_samples=10,
+            cluster_selection_epsilon=0.3
+        )
 
-    # Remove noise (-1)
-    valid_idx = labels != -1
+        labels = model.fit_predict(X)
 
-    if len(set(labels[valid_idx])) > 1:
-        score = silhouette_score(X[valid_idx], labels[valid_idx])
-    else:
-        score = -1
+        score = safe_silhouette(X, labels)
 
-    return model, labels, score
+        logging.info(f"HDBSCAN score={score}")
+        logging.info(f"HDBSCAN clusters={len(set(labels))}")
 
+        return model, labels, score
 
-    
+    except Exception as e:
+        logging.error(f"HDBSCAN failed: {e}")
+        return None, np.zeros(len(X)), -1

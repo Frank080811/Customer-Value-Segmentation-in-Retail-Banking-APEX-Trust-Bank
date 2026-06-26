@@ -51,3 +51,5 @@ loguru==0.7.2
 # Streaming
 # ==========================================
 redis==5.0.4
+psycopg2
+hdbscan
