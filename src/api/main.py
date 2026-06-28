@@ -1,16 +1,16 @@
-# main.py
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from typing import List
 import logging
 from sqlalchemy import text
+from fastapi.responses import JSONResponse
+import pandas as pd
+import os
 
 from src.api.schemas import CustomerInput
 from src.api.inference import predict_segment
 from src.pipeline.retrain import retrain_if_needed
-
 from src.config.database import engine
-from src.utils.redis_client import publish_event, consume_events
+from src.utils.redis_client import publish_event, consume_events, redis_client
 
 logging.basicConfig(level=logging.INFO)
 
@@ -20,46 +20,93 @@ app = FastAPI(
     version="2.0.0"
 )
 
-# ---------------------------
-# HEALTH CHECK
-# ---------------------------
-@app.get("/")
-def home():
-    return {"status": "running"}
+# ==========================================
+# 🔥 GLOBAL ERROR HANDLER
+# ==========================================
+@app.middleware("http")
+async def catch_exceptions(request, call_next):
+    try:
+        return await call_next(request)
 
+    except Exception as e:
+        logging.error(f"❌ Global error: {str(e)}")
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "error",
+                "message": "Internal server error",
+                "data": []
+            }
+        )
+
+
+# ==========================================
+# HEALTH CHECK
+# ==========================================
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    db_status = "down"
+
+    try:
+        if engine:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            db_status = "up"
+    except:
+        pass
+
+    return {
+        "status": "healthy",
+        "database": db_status,
+        "redis": "up" if redis_client else "down"
+    }
 
 
-# ---------------------------
-# FETCH DATA FROM POSTGRES
-# ---------------------------
+# ==========================================
+# DATA ENDPOINT (DB → CSV FALLBACK)
+# ==========================================
+CSV_PATH = "data/segmented/segmented_customers.csv"
+
+
 @app.get("/data")
 def get_data():
     try:
-        query = "SELECT * FROM customer_segments LIMIT 10000"
+        if engine:
+            query = "SELECT * FROM customer_segments LIMIT 10000"
 
-        with engine.connect() as conn:
-            result = conn.execute(text(query))
-            data = [dict(row._mapping) for row in result]
+            with engine.connect() as conn:
+                result = conn.execute(text(query))
+                data = [dict(row._mapping) for row in result]
 
-        return {"status": "success", "data": data}
+            if len(data) > 0:
+                logging.info("✅ Data loaded from PostgreSQL")
+                return {"status": "success", "data": data}
+
+        raise Exception("DB unavailable or empty")
 
     except Exception as e:
-        logging.error(str(e))
-        raise HTTPException(status_code=500, detail="Failed to load data")
+        logging.warning(f"⚠️ DB failed → CSV fallback: {str(e)}")
+
+        if os.path.exists(CSV_PATH):
+            df = pd.read_csv(CSV_PATH)
+
+            return {
+                "status": "fallback",
+                "data": df.to_dict(orient="records")
+            }
+
+        return {"status": "error", "data": []}
 
 
-# ---------------------------
-# REAL-TIME PREDICTION + STREAM
-# ---------------------------
+# ==========================================
+# REAL-TIME PREDICTION
+# ==========================================
 @app.post("/predict")
 def predict(customer: CustomerInput):
     try:
         result = predict_segment(customer.dict())
 
-        # SEND TO REDIS STREAM
         publish_event({
             "input": customer.dict(),
             "prediction": result
@@ -68,13 +115,18 @@ def predict(customer: CustomerInput):
         return {"status": "success", "data": result}
 
     except Exception as e:
-        logging.error(str(e))
-        raise HTTPException(status_code=500, detail="Prediction failed")
+        logging.error(f"Prediction error: {str(e)}")
+
+        return {
+            "status": "error",
+            "message": "Prediction failed",
+            "data": {}
+        }
 
 
-# ---------------------------
+# ==========================================
 # BATCH PREDICTION
-# ---------------------------
+# ==========================================
 @app.post("/batch_predict")
 def batch_predict(customers: List[CustomerInput]):
     try:
@@ -87,31 +139,34 @@ def batch_predict(customers: List[CustomerInput]):
         }
 
     except Exception as e:
-        logging.error(str(e))
-        raise HTTPException(status_code=500, detail="Batch prediction failed")
+        logging.error(f"Batch error: {str(e)}")
+
+        return {
+            "status": "error",
+            "data": []
+        }
 
 
-# ---------------------------
-# REDIS STREAM ENDPOINT
-# ---------------------------
+# ==========================================
+# REDIS STREAM
+# ==========================================
 @app.get("/stream")
 def stream():
     try:
-        events = consume_events()
-        return {"data": events}
-    except Exception as e:
-        logging.error(str(e))
+        return {"data": consume_events()}
+    except:
         return {"data": []}
 
 
-# ---------------------------
+# ==========================================
 # RETRAIN
-# ---------------------------
+# ==========================================
 @app.post("/retrain")
 def retrain():
     try:
         retrain_if_needed()
         return {"status": "success"}
     except Exception as e:
-        logging.error(str(e))
-        raise HTTPException(status_code=500, detail="Retraining failed")
+        logging.error(f"Retrain error: {str(e)}")
+
+        return {"status": "error"}

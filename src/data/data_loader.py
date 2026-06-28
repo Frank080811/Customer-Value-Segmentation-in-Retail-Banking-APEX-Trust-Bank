@@ -1,75 +1,72 @@
 import pandas as pd
-from pymongo import MongoClient
-from sqlalchemy import create_engine
-import certifi
 import logging
-import os
-
-from src.config.settings import (
-    MONGO_URI,
-    DATABASE_NAME,
-    COLLECTION_NAME,
-    DATA_PATH,
-)
+from pymongo import MongoClient
 
 logging.basicConfig(level=logging.INFO)
 
+CSV_PATH = "data/segmented/segmented_customers.csv"
 
-# ---------------------------
-# LOAD DATA FUNCTION
-# ---------------------------
-def load_data(source="csv"):
 
-    try:
-        # ==========================
-        # MONGODB (TRAINING SOURCE)
-        # ==========================
-        if source == "mongo":
+def load_data(source="mongo", limit=200000):
 
-            if not MONGO_URI:
-                raise ValueError("❌ MONGO_URI not set in environment")
-
-            logging.info("📥 Loading data from MongoDB...")
+    # ==========================
+    # TRY MONGO (NON-BLOCKING)
+    # ==========================
+    if source == "mongo":
+        try:
+            logging.info("📥 Connecting to MongoDB...")
 
             client = MongoClient(
-                MONGO_URI,
-                tls=True,
-                tlsCAFile=certifi.where()
+                "mongodb://localhost:27017/",
+                serverSelectionTimeoutMS=3000,  
+                socketTimeoutMS=5000,  
+                connectTimeoutMS=3000
             )
 
-            db = client[DATABASE_NAME]
-            collection = db[COLLECTION_NAME]
+            # Force connection test
+            client.admin.command("ping")
 
-            data = list(collection.find())
+            db = client["customer_db"]
+            collection = db["transactions"]
 
-            if not data:
-                raise ValueError("⚠️ No data found in MongoDB collection")
+            logging.info("📊 Fetching data from Mongo (safe mode)...")
+
+            # ==========================
+            # SAFE STREAMING LOAD
+            # ==========================
+            cursor = collection.find({}, {"_id": 0}).batch_size(5000).limit(limit)
+
+            data = []
+            for i, doc in enumerate(cursor):
+                data.append(doc)
+
+                if i % 10000 == 0 and i > 0:
+                    logging.info(f"Loaded {i} records from Mongo...")
+
+            if len(data) == 0:
+                raise Exception("Mongo returned empty dataset")
 
             df = pd.DataFrame(data)
 
-            logging.info(f"✅ Loaded {len(df)} records from MongoDB")
+            logging.info(f"✅ Mongo load complete: {df.shape}")
 
             return df
 
-        # ==========================
-        # CSV (FALLBACK / LOCAL TEST)
-        # ==========================
-        elif source == "csv":
+        except Exception as e:
+            logging.warning(f"⚠️ Mongo failed → {str(e)}")
 
-            if not DATA_PATH or not os.path.exists(DATA_PATH):
-                raise ValueError("❌ DATA_PATH not found")
+    # ==========================
+    # CSV FALLBACK (INSTANT)
+    # ==========================
+    try:
+        logging.info("📁 Loading from CSV fallback...")
 
-            logging.info("📥 Loading data from CSV...")
+        df = pd.read_csv(CSV_PATH)
 
-            df = pd.read_csv(DATA_PATH)
+        logging.info(f"✅ CSV loaded: {df.shape}")
 
-            logging.info(f"✅ Loaded {len(df)} records from CSV")
-
-            return df
-
-        else:
-            raise ValueError("❌ Unsupported data source")
+        return df
 
     except Exception as e:
-        logging.error(f"❌ Data loading failed: {str(e)}")
-        raise
+        logging.error(f"❌ CSV load failed: {str(e)}")
+        raise ValueError("No valid data source available")

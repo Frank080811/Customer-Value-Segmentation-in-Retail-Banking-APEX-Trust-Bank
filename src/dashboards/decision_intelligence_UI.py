@@ -1,4 +1,4 @@
-# src/dashboard/decision_intelligence_UI.py
+# src/dashboards/decision_intelligence_UI.py
 
 import streamlit as st
 import pandas as pd
@@ -8,6 +8,7 @@ import mlflow
 import os
 import logging
 import numpy as np
+from datetime import datetime
 from streamlit_autorefresh import st_autorefresh
 
 # ---------------------------
@@ -25,19 +26,32 @@ st.set_page_config(
 logging.basicConfig(level=logging.INFO)
 
 # ---------------------------
-# API SAFE CALL
+# SAFE API CALL (RETRY)
 # ---------------------------
-def safe_request(url, method="GET", payload=None):
-    try:
-        if method == "GET":
-            res = requests.get(url, timeout=5)
-        else:
-            res = requests.post(url, json=payload, timeout=5)
+def safe_request(url, method="GET", payload=None, retries=2):
+    for _ in range(retries):
+        try:
+            if method == "GET":
+                res = requests.get(url, timeout=4)
+            else:
+                res = requests.post(url, json=payload, timeout=4)
 
-        return res.json() if res.status_code == 200 else None
-    except Exception as e:
-        logging.error(f"API error: {str(e)}")
-        return None
+            if res.status_code == 200:
+                return res.json()
+
+        except Exception as e:
+            logging.warning(f"API retry: {str(e)}")
+
+    return None
+
+
+# ---------------------------
+# HEALTH CHECK
+# ---------------------------
+def check_api_health():
+    res = safe_request(f"{API_URL}/health")
+    return res if res else {"status": "down"}
+
 
 # ---------------------------
 # LOAD DATA
@@ -45,9 +59,14 @@ def safe_request(url, method="GET", payload=None):
 @st.cache_data(ttl=30)
 def fetch_data():
     data = safe_request(f"{API_URL}/data")
+
     if data and "data" in data:
-        return pd.DataFrame(data["data"])
+        df = pd.DataFrame(data["data"])
+        df["last_updated"] = datetime.now()
+        return df
+
     return pd.DataFrame()
+
 
 df = fetch_data()
 
@@ -62,20 +81,29 @@ if refresh:
     st_autorefresh(interval=5000, key="refresh")
 
 # ---------------------------
-# EMPTY DATA
+# SYSTEM STATUS
+# ---------------------------
+health = check_api_health()
+
+st.sidebar.markdown("### 🟢 System Status")
+
+st.sidebar.success(f"API: {health.get('status', 'down')}")
+st.sidebar.info(f"DB: {health.get('database', 'unknown')}")
+st.sidebar.info(f"Redis: {health.get('redis', 'unknown')}")
+
+# ---------------------------
+# EMPTY DATA HANDLING
 # ---------------------------
 if df.empty:
-    st.error("🚫 No data available from API")
+    st.error("🚫 No data available")
     st.stop()
 
 # ---------------------------
-# SEGMENT LABELS
+# DATA CLEANING
 # ---------------------------
 df["segment"] = df.get("segment", "Unknown")
 
-# ---------------------------
 # CLV
-# ---------------------------
 if {"avg_transaction_amount", "transaction_count", "recency_days"}.issubset(df.columns):
     df["CLV"] = (
         df["avg_transaction_amount"]
@@ -94,6 +122,7 @@ segments = st.sidebar.multiselect(
 
 if "recency_days" in df.columns:
     recency_filter = st.sidebar.slider("Recency", 0, 600, (0, 300))
+
     df = df[
         (df["segment"].isin(segments)) &
         (df["recency_days"].between(*recency_filter))
@@ -103,38 +132,42 @@ if "recency_days" in df.columns:
 # HEADER
 # ---------------------------
 st.title("🏦 ApexTrust Customer Intelligence Platform")
-st.caption("Production Decision Intelligence Dashboard")
+st.caption(f"🚀 Live System | Updated: {datetime.now().strftime('%H:%M:%S')}")
 
 # ---------------------------
 # KPI LAYER
 # ---------------------------
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 
 col1.metric("Customers", f"{len(df):,}")
 col2.metric("Revenue", f"{df['total_transaction_amount'].sum():,.0f}")
 col3.metric("Avg Balance", f"{df['avg_account_balance'].mean():,.0f}")
 col4.metric("Avg CLV", f"{df['CLV'].mean():,.0f}" if "CLV" in df else "N/A")
+col5.metric("Churn Risk", len(df[df["recency_days"] > 300]))
 
 # ---------------------------
-# TABS (MODERN UI)
+# TABS
 # ---------------------------
 tab1, tab2, tab3, tab4 = st.tabs(
     ["📊 Overview", "🧠 Intelligence", "⚡ Prediction", "📡 Monitoring"]
 )
 
 # ==========================
-# TAB 1: OVERVIEW
+# OVERVIEW
 # ==========================
 with tab1:
 
     st.subheader("Segment Distribution")
 
+    segment_counts = df["segment"].value_counts().reset_index()
+    segment_counts.columns = ["segment", "count"]
+
     fig = px.bar(
-        df["segment"].value_counts().reset_index(),
-        x="index",
-        y="segment",
-        color="index",
-        text="segment"
+        segment_counts,
+        x="segment",
+        y="count",
+        color="segment",
+        text="count"
     )
     st.plotly_chart(fig, use_container_width=True)
 
@@ -146,40 +179,45 @@ with tab1:
         y="total_transaction_amount",
         color="segment",
         size="avg_account_balance",
-        hover_data=["CustomerID"] if "CustomerID" in df else None
+        hover_data=df.columns
     )
     st.plotly_chart(fig, use_container_width=True)
 
+    if "CLV" in df:
+        st.subheader("CLV Distribution")
+        fig = px.histogram(df, x="CLV", color="segment", nbins=50)
+        st.plotly_chart(fig, use_container_width=True)
+
 # ==========================
-# TAB 2: INTELLIGENCE
+# INTELLIGENCE
 # ==========================
 with tab2:
 
-    st.subheader("🧠 Business Insights")
+    high_value = df[df["segment"].str.contains("High", case=False)]
+    inactive = df[df["segment"].str.contains("Inactive", case=False)]
 
-    high_value = df[df["segment"].str.contains("High")]
-    inactive = df[df["segment"].str.contains("Inactive")]
+    colA, colB = st.columns(2)
 
-    st.success(f"💰 High Value Customers: {len(high_value)}")
-    st.warning(f"⚠️ Inactive Customers: {len(inactive)}")
+    colA.success(f"High Value: {len(high_value)}")
+    colB.warning(f"Inactive: {len(inactive)}")
 
-    if not high_value.empty:
-        st.info("👉 Focus on retention strategies for high-value customers")
+    st.subheader("Revenue by Segment")
 
-    if not inactive.empty:
-        st.error("👉 Reactivation campaign needed for inactive customers")
+    rev = df.groupby("segment")["total_transaction_amount"].sum().reset_index()
 
-    st.subheader("Top Customers")
+    fig = px.pie(rev, names="segment", values="total_transaction_amount")
+    st.plotly_chart(fig, use_container_width=True)
 
     if "CLV" in df:
+        st.subheader("Top Customers")
         st.dataframe(df.nlargest(10, "CLV"))
 
 # ==========================
-# TAB 3: PREDICTION
+# PREDICTION
 # ==========================
 with tab3:
 
-    st.subheader("⚡ Real-Time Prediction")
+    st.subheader("Real-Time Prediction")
 
     with st.form("predict"):
         input_data = {
@@ -197,16 +235,16 @@ with tab3:
         result = safe_request(f"{API_URL}/predict", "POST", input_data)
 
         if result:
-            st.success(f"🎯 Segment: {result['data']['segment']}")
+            st.success(f"Segment: {result['data']['segment']}")
         else:
             st.error("Prediction failed")
 
 # ==========================
-# TAB 4: MONITORING
+# MONITORING
 # ==========================
 with tab4:
 
-    st.subheader("📡 Model Monitoring")
+    st.subheader("Model Monitoring")
 
     try:
         mlflow.set_tracking_uri(MLFLOW_URI)
@@ -215,19 +253,36 @@ with tab4:
         if not runs.empty:
             latest = runs.iloc[0]
 
-            st.metric("Silhouette Score", round(latest["metrics.silhouette_score"], 3))
+            st.metric("Silhouette Score", round(latest.get("metrics.silhouette_score", 0), 3))
 
-            if "params.n_clusters" in latest:
-                st.metric("Clusters", int(latest["params.n_clusters"]))
+    except Exception:
+        st.warning("MLflow not available")
 
-    except:
-        st.warning("MLflow not reachable")
-
-    st.subheader("Live Streaming")
+    st.subheader("Live Stream")
 
     stream_data = safe_request(f"{API_URL}/stream")
 
     if stream_data and "data" in stream_data:
-        st.dataframe(pd.DataFrame(stream_data["data"]).tail(20))
+
+        stream_df = pd.DataFrame(stream_data["data"])
+
+        if not stream_df.empty:
+            st.dataframe(stream_df.tail(20))
+
+            if "prediction" in stream_df.columns:
+                pred_df = pd.json_normalize(stream_df["prediction"])
+
+                if "segment" in pred_df.columns:
+                    live_counts = pred_df["segment"].value_counts().reset_index()
+                    live_counts.columns = ["segment", "count"]
+
+                    fig = px.bar(
+                        live_counts,
+                        x="segment",
+                        y="count",
+                        title="Live Segment Distribution"
+                    )
+                    st.plotly_chart(fig, use_container_width=True)
+
     else:
         st.info("No streaming data")

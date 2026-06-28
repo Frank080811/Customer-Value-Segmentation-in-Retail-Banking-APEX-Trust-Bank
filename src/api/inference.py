@@ -3,18 +3,49 @@ import numpy as np
 import pandas as pd
 import logging
 
-from src.config.settings import MODEL_PATH, SCALER_PATH
+from src.config.settings import MODEL_PATH
 
 logging.basicConfig(level=logging.INFO)
 
-model = joblib.load(MODEL_PATH)
-scaler = joblib.load(SCALER_PATH)
 
-FEATURE_COLUMNS = list(scaler.feature_names_in_)
+# ==========================
+# LOAD FULL PIPELINE
+# ==========================
+pipeline = joblib.load(MODEL_PATH)
 
-logging.info(f"✅ Expected features: {FEATURE_COLUMNS}")
+if not isinstance(pipeline, dict):
+    raise ValueError("❌ Model file is outdated. Please retrain and upload new pipeline.")
+
+model = pipeline.get("model")
+scaler = pipeline.get("scaler")
+pca = pipeline.get("pca")
+FEATURE_COLUMNS = pipeline.get("features")
+cluster_map = pipeline.get("cluster_map", {})
+
+# ==========================
+# VALIDATION
+# ==========================
+if model is None:
+    raise ValueError("❌ Model missing in pipeline")
+
+if not hasattr(model, "predict"):
+    logging.warning("⚠️ Model loaded but predict not detected — continuing anyway")
+
+if scaler is None:
+    raise ValueError("❌ Scaler missing in pipeline")
+
+if pca is None:
+    raise ValueError("❌ PCA missing in pipeline")
+
+if FEATURE_COLUMNS is None:
+    raise ValueError("❌ Feature list missing in pipeline")
+
+logging.info(f"✅ Loaded pipeline with features: {FEATURE_COLUMNS}")
 
 
+# ==========================
+# PREPROCESS INPUT
+# ==========================
 def preprocess_input(data: dict):
 
     df = pd.DataFrame([data])
@@ -54,36 +85,33 @@ def preprocess_input(data: dict):
     X = df.reindex(columns=FEATURE_COLUMNS)
 
     if X.isnull().any().any():
-        raise ValueError("Missing features after alignment")
+        raise ValueError("❌ Missing features after alignment")
 
-    return X
+    # ==========================
+    # 🔥 SAME PIPELINE AS TRAINING
+    # ==========================
+    X = np.log1p(X)
+    X_scaled = scaler.transform(X)
+    X_pca = pca.transform(X_scaled)
+
+    return X_pca
 
 
+# ==========================
+# PREDICTION
+# ==========================
 def predict_segment(data: dict):
 
     try:
         X = preprocess_input(data)
 
-        X_scaled = scaler.transform(X)
-        cluster = model.predict(X_scaled)[0]
+        cluster = int(model.predict(X)[0])
 
         return {
-            "cluster": int(cluster),
-            "segment": map_cluster(cluster)
+            "cluster": cluster,
+            "segment": cluster_map.get(cluster, "Unknown")
         }
 
     except Exception as e:
         logging.error(f"Inference error: {str(e)}")
         raise
-
-
-def map_cluster(cluster):
-
-    cluster_map = {
-        0: "High Value Customers",
-        1: "Loyal Customers",
-        2: "Low Value Customers",
-        3: "Inactive Customers"
-    }
-
-    return cluster_map.get(cluster, "Unknown")
