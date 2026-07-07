@@ -5,41 +5,88 @@ from sqlalchemy import text
 from fastapi.responses import JSONResponse
 import pandas as pd
 import os
+import uuid
+from datetime import datetime
+import time
+import threading
+
+from kafka.admin import KafkaAdminClient, NewTopic
 
 from src.api.schemas import CustomerInput
 from src.api.inference import predict_segment
 from src.pipeline.retrain import retrain_if_needed
-from src.config.database import engine
+from src.config.database import get_engine
 from src.utils.redis_client import publish_event, consume_events, redis_client
+from src.config.db_init import create_tables
+from src.api.monitoring import compute_drift
 
 logging.basicConfig(level=logging.INFO)
 
+# KAFKA CONFIG
+KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "predictions")
+
 app = FastAPI(
     title="ApexTrust Customer Segmentation API",
-    description="Real-time customer segmentation with streaming + PostgreSQL",
-    version="2.0.0"
+    description="Real-time customer segmentation with streaming + PostgreSQL + Kafka",
+    version="2.3.0"
 )
 
 # ==========================================
-# 🔥 GLOBAL ERROR HANDLER
+# GLOBAL ERROR HANDLER
 # ==========================================
 @app.middleware("http")
 async def catch_exceptions(request, call_next):
     try:
         return await call_next(request)
-
     except Exception as e:
         logging.error(f"❌ Global error: {str(e)}")
-
         return JSONResponse(
             status_code=200,
-            content={
-                "status": "error",
-                "message": "Internal server error",
-                "data": []
-            }
+            content={"status": "error", "message": "Internal server error", "data": []}
         )
 
+# ==========================================
+# KAFKA SAFE TOPIC CREATION
+# ==========================================
+def create_kafka_topic():
+
+    for i in range(10):
+        try:
+            admin = KafkaAdminClient(bootstrap_servers=KAFKA_BROKER)
+
+            topic = NewTopic(
+                name=KAFKA_TOPIC,
+                num_partitions=1,
+                replication_factor=1
+            )
+
+            admin.create_topics([topic], validate_only=False)
+
+            logging.info(f"✅ Kafka topic ready: {KAFKA_TOPIC}")
+            return
+
+        except Exception as e:
+            logging.warning(f"⚠️ Kafka not ready (attempt {i+1}): {e}")
+            time.sleep(5)
+
+    logging.error("❌ Kafka topic creation failed after retries")
+
+# ==========================================
+# STARTUP
+# ==========================================
+@app.on_event("startup")
+def startup_event():
+    create_tables()
+
+    # 🚀 RUN KAFKA INIT IN BACKGROUND (NON-BLOCKING)
+    def kafka_init():
+        try:
+            create_kafka_topic()
+        except Exception as e:
+            logging.warning(f"⚠️ Kafka init skipped: {e}")
+
+    threading.Thread(target=kafka_init, daemon=True).start()
 
 # ==========================================
 # HEALTH CHECK
@@ -49,6 +96,7 @@ def health():
     db_status = "down"
 
     try:
+        engine = get_engine()
         if engine:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
@@ -62,93 +110,117 @@ def health():
         "redis": "up" if redis_client else "down"
     }
 
+# ==========================================
+# DRIFT
+# ==========================================
+@app.get("/drift")
+def drift():
+    try:
+        return compute_drift()
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 # ==========================================
-# DATA ENDPOINT (DB → CSV FALLBACK)
+# DATA ENDPOINT
 # ==========================================
 CSV_PATH = "data/segmented/segmented_customers.csv"
-
 
 @app.get("/data")
 def get_data():
     try:
-        if engine:
-            query = "SELECT * FROM customer_segments LIMIT 10000"
+        engine = get_engine()
 
+        if engine:
             with engine.connect() as conn:
-                result = conn.execute(text(query))
+                result = conn.execute(text("SELECT * FROM customer_segments LIMIT 10000"))
                 data = [dict(row._mapping) for row in result]
 
-            if len(data) > 0:
+            if data:
                 logging.info("✅ Data loaded from PostgreSQL")
                 return {"status": "success", "data": data}
 
-        raise Exception("DB unavailable or empty")
+        raise Exception("DB empty")
 
     except Exception as e:
-        logging.warning(f"⚠️ DB failed → CSV fallback: {str(e)}")
+        logging.warning(f"⚠️ DB fallback: {e}")
 
         if os.path.exists(CSV_PATH):
             df = pd.read_csv(CSV_PATH)
-
-            return {
-                "status": "fallback",
-                "data": df.to_dict(orient="records")
-            }
+            return {"status": "fallback", "data": df.to_dict("records")}
 
         return {"status": "error", "data": []}
 
-
 # ==========================================
-# REAL-TIME PREDICTION
+# PREDICT
 # ==========================================
 @app.post("/predict")
 def predict(customer: CustomerInput):
-    try:
-        result = predict_segment(customer.dict())
 
+    try:
+        data = customer.dict()
+
+        result = predict_segment(data)
+
+        request_id = str(uuid.uuid4())
+        timestamp = datetime.utcnow()
+
+        # REDIS STREAM
         publish_event({
-            "input": customer.dict(),
+            "request_id": request_id,
+            "timestamp": str(timestamp),
+            "input": data,
             "prediction": result
         })
 
-        return {"status": "success", "data": result}
+        # KAFKA STREAM (SAFE)
+        try:
+            from src.utils.kafka_producer import send_event
 
-    except Exception as e:
-        logging.error(f"Prediction error: {str(e)}")
+            send_event({
+                "request_id": request_id,
+                "timestamp": str(timestamp),
+                "input": data,
+                "prediction": result
+            })
 
-        return {
-            "status": "error",
-            "message": "Prediction failed",
-            "data": {}
-        }
+        except Exception as e:
+            logging.warning(f"⚠️ Kafka send failed: {e}")
 
+        # POSTGRES LOGGING
+        try:
+            engine = get_engine()
 
-# ==========================================
-# BATCH PREDICTION
-# ==========================================
-@app.post("/batch_predict")
-def batch_predict(customers: List[CustomerInput]):
-    try:
-        results = [predict_segment(c.dict()) for c in customers]
+            if engine:
+                pd.DataFrame([{
+                    "request_id": request_id,
+                    "timestamp": timestamp,
+                    "cluster": result["cluster"],
+                    "segment": result["segment"],
+                    **data
+                }]).to_sql(
+                    "prediction_logs",
+                    engine,
+                    if_exists="append",
+                    index=False
+                )
+
+                logging.info(f"✅ Prediction logged: {request_id}")
+
+        except Exception as e:
+            logging.warning(f"⚠️ DB log failed: {e}")
 
         return {
             "status": "success",
-            "count": len(results),
-            "data": results
+            "request_id": request_id,
+            "data": result
         }
 
     except Exception as e:
-        logging.error(f"Batch error: {str(e)}")
-
-        return {
-            "status": "error",
-            "data": []
-        }
-
+        logging.error(f"❌ Prediction error: {e}")
+        return {"status": "error", "data": {}}
 
 # ==========================================
-# REDIS STREAM
+# STREAM
 # ==========================================
 @app.get("/stream")
 def stream():
@@ -157,6 +229,17 @@ def stream():
     except:
         return {"data": []}
 
+# ==========================================
+# BATCH
+# ==========================================
+@app.post("/batch_predict")
+def batch_predict(customers: List[CustomerInput]):
+    try:
+        results = [predict_segment(c.dict()) for c in customers]
+        return {"status": "success", "count": len(results), "data": results}
+    except Exception as e:
+        logging.error(f"Batch error: {e}")
+        return {"status": "error", "data": []}
 
 # ==========================================
 # RETRAIN
@@ -167,6 +250,5 @@ def retrain():
         retrain_if_needed()
         return {"status": "success"}
     except Exception as e:
-        logging.error(f"Retrain error: {str(e)}")
-
+        logging.error(f"Retrain error: {e}")
         return {"status": "error"}

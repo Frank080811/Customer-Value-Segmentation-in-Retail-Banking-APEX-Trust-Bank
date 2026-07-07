@@ -11,6 +11,12 @@ load_dotenv()
 # ---------------------------
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
+ENV = os.getenv("ENV", "dev")
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+MONGO_URI = os.getenv("MONGO_URI")
+MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI")
+
 # ---------------------------
 # DATABASE
 # ---------------------------

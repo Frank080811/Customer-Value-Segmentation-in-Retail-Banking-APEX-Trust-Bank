@@ -1,4 +1,3 @@
-import hdbscan
 import numpy as np
 import logging
 
@@ -71,31 +70,3 @@ def train_kmeans(X):
     logging.info(f"✅ Best KMeans score: {best_score}")
 
     return best_model, best_labels, best_score
-
-
-# ==========================
-# HDBSCAN
-# ==========================
-def train_hdbscan(X):
-
-    logging.info("🔍 Training HDBSCAN...")
-
-    try:
-        model = hdbscan.HDBSCAN(
-            min_cluster_size=max(50, int(0.01 * len(X))),  # 🔥 adaptive
-            min_samples=10,
-            cluster_selection_epsilon=0.3
-        )
-
-        labels = model.fit_predict(X)
-
-        score = safe_silhouette(X, labels)
-
-        logging.info(f"HDBSCAN score={score}")
-        logging.info(f"HDBSCAN clusters={len(set(labels))}")
-
-        return model, labels, score
-
-    except Exception as e:
-        logging.error(f"HDBSCAN failed: {e}")
-        return None, np.zeros(len(X)), -1

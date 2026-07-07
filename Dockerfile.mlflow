@@ -1,11 +1,10 @@
-FROM python:3.11
+FROM python:3.11-slim
 
-RUN pip install --no-cache-dir mlflow
-
-# Create directory for artifacts
-RUN mkdir -p /mlflow
+RUN pip install mlflow
 
 WORKDIR /mlflow
+
+RUN mkdir -p /mlflow/artifacts
 
 CMD mlflow server \
     --backend-store-uri sqlite:///mlflow.db \

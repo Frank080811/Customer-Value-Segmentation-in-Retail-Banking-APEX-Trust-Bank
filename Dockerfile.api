@@ -1,43 +1,43 @@
 FROM python:3.11-slim
 
-# ---------------------------
+WORKDIR /app
+
+# ==========================
 # SYSTEM DEPENDENCIES
-# ---------------------------
+# ==========================
 RUN apt-get update && apt-get install -y \
-    gcc \
-    g++ \
     build-essential \
-    python3-dev \
-    libopenblas-dev \
-    libglib2.0-0 \
-    libsm6 \
-    libxext6 \
-    libxrender-dev \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# ---------------------------
-# WORKDIR
-# ---------------------------
-WORKDIR /app
+# ==========================
+# PIP OPTIMIZATION
+# ==========================
+ENV PIP_DEFAULT_TIMEOUT=100 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# ---------------------------
-# COPY FILES
-# ---------------------------
-COPY requirements.txt .
+# ==========================
+# INSTALL CORE
+# ==========================
+COPY requirements-core.txt .
 
-# ---------------------------
-# INSTALL PYTHON DEPENDENCIES
-# ---------------------------
-RUN pip install --no-cache-dir -r requirements.txt
-RUN apt-get update && apt-get install -y curl
+RUN pip install --upgrade pip && \
+    pip install --retries 10 --timeout 1000 -r requirements-core.txt
 
-# ---------------------------
-# COPY PROJECT
-# ---------------------------
+# ==========================
+# INSTALL HEAVY
+# ==========================
+COPY requirements-heavy.txt .
+
+RUN pip install --retries 10 --timeout 1000 -r requirements-heavy.txt
+
+# ==========================
+# COPY APPLICATION
+# ==========================
 COPY . .
 
-# ---------------------------
-# RUN API
-# ---------------------------
+# ==========================
+# START API
+# ==========================
 CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -4,17 +4,20 @@ import pandas as pd
 import logging
 
 from src.config.settings import MODEL_PATH
+from src.api.monitoring import compute_drift
 
 logging.basicConfig(level=logging.INFO)
 
-
 # ==========================
-# LOAD FULL PIPELINE
+# LOAD PIPELINE
 # ==========================
-pipeline = joblib.load(MODEL_PATH)
+try:
+    pipeline = joblib.load(MODEL_PATH)
+except Exception as e:
+    raise RuntimeError(f"❌ Failed to load model pipeline: {e}")
 
 if not isinstance(pipeline, dict):
-    raise ValueError("❌ Model file is outdated. Please retrain and upload new pipeline.")
+    raise ValueError("❌ Model file is outdated. Please retrain pipeline.")
 
 model = pipeline.get("model")
 scaler = pipeline.get("scaler")
@@ -29,7 +32,7 @@ if model is None:
     raise ValueError("❌ Model missing in pipeline")
 
 if not hasattr(model, "predict"):
-    logging.warning("⚠️ Model loaded but predict not detected — continuing anyway")
+    raise ValueError("❌ Loaded model does not support prediction")
 
 if scaler is None:
     raise ValueError("❌ Scaler missing in pipeline")
@@ -40,7 +43,17 @@ if pca is None:
 if FEATURE_COLUMNS is None:
     raise ValueError("❌ Feature list missing in pipeline")
 
-logging.info(f"✅ Loaded pipeline with features: {FEATURE_COLUMNS}")
+logging.info(f"✅ Pipeline loaded successfully with features: {FEATURE_COLUMNS}")
+
+
+# ==========================
+# SAFE INPUT HANDLING
+# ==========================
+def safe_get(data, key, default=0.0):
+    try:
+        return float(data.get(key, default))
+    except Exception:
+        return default
 
 
 # ==========================
@@ -48,17 +61,14 @@ logging.info(f"✅ Loaded pipeline with features: {FEATURE_COLUMNS}")
 # ==========================
 def preprocess_input(data: dict):
 
-    df = pd.DataFrame([data])
-
-    # ==========================
-    # BASE FEATURES
-    # ==========================
-    df["transaction_count"] = df.get("transaction_count", 0)
-    df["total_transaction_amount"] = df.get("total_transaction_amount", 0)
-    df["avg_account_balance"] = df.get("avg_account_balance", 0)
-    df["recency_days"] = df.get("recency_days", 1)
-    df["avg_transaction_amount"] = df.get("avg_transaction_amount", 0)
-    df["high_value_transaction_rate"] = df.get("high_value_transaction_rate", 0)
+    df = pd.DataFrame([{
+        "transaction_count": safe_get(data, "transaction_count", 0),
+        "total_transaction_amount": safe_get(data, "total_transaction_amount", 0),
+        "avg_account_balance": safe_get(data, "avg_account_balance", 0),
+        "recency_days": safe_get(data, "recency_days", 1),
+        "avg_transaction_amount": safe_get(data, "avg_transaction_amount", 0),
+        "high_value_transaction_rate": safe_get(data, "high_value_transaction_rate", 0)
+    }])
 
     # ==========================
     # DERIVED FEATURES
@@ -85,33 +95,47 @@ def preprocess_input(data: dict):
     X = df.reindex(columns=FEATURE_COLUMNS)
 
     if X.isnull().any().any():
-        raise ValueError("❌ Missing features after alignment")
+        missing_cols = X.columns[X.isnull().any()].tolist()
+        raise ValueError(f"❌ Missing features after alignment: {missing_cols}")
 
     # ==========================
-    # 🔥 SAME PIPELINE AS TRAINING
+    # TRANSFORM
     # ==========================
-    X = np.log1p(X)
-    X_scaled = scaler.transform(X)
+    X_log = np.log1p(X)
+    X_scaled = scaler.transform(X_log)
     X_pca = pca.transform(X_scaled)
 
-    return X_pca
+    return X_pca, X  # 🔥 return both for drift
 
 
 # ==========================
-# PREDICTION
+# PREDICTION + DRIFT
 # ==========================
 def predict_segment(data: dict):
 
     try:
-        X = preprocess_input(data)
+        X_pca, X_raw = preprocess_input(data)
 
-        cluster = int(model.predict(X)[0])
+        cluster = int(model.predict(X_pca)[0])
+        segment = cluster_map.get(cluster, "Unknown")
+
+        # ==========================
+        # 🔥 DRIFT CHECK
+        # ==========================
+        drift_result = None
+        try:
+            drift_result = compute_drift(X_raw)
+        except Exception as drift_error:
+            logging.warning(f"⚠️ Drift check failed: {drift_error}")
+
+        logging.info(f"Prediction → Cluster: {cluster}, Segment: {segment}")
 
         return {
             "cluster": cluster,
-            "segment": cluster_map.get(cluster, "Unknown")
+            "segment": segment,
+            "drift": drift_result  # 🔥 include drift output
         }
 
     except Exception as e:
-        logging.error(f"Inference error: {str(e)}")
-        raise
+        logging.error(f"❌ Inference error: {str(e)}")
+        raise RuntimeError(f"Inference failed: {str(e)}")

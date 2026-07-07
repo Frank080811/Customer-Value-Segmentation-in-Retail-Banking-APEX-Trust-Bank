@@ -2,127 +2,70 @@ version: "3.9"
 
 services:
 
-  # ==========================
-  # POSTGRES DATABASE
-  # ==========================
-  postgres:
+  mongo_db:
+    image: mongo:7
+    container_name: mongo_db
+    restart: always
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+
+  postgres_db:
     image: postgres:15
     container_name: postgres_db
     restart: always
-    environment:
-      POSTGRES_DB: customer_db
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+    env_file: .env
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
 
-  # ==========================
-  # REDIS (STREAMING)
-  # ==========================
-  redis:
+  redis_cache:
     image: redis:7
     container_name: redis_cache
     restart: always
     ports:
       - "6379:6379"
-    command: ["redis-server", "--appendonly", "yes"]
 
-  # ==========================
-  # ✅ FINAL MLFLOW FIX
-  # ==========================
-  mlflow:
-    image: ghcr.io/mlflow/mlflow:latest
+  mlflow_server:
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
     container_name: mlflow_server
     restart: always
     ports:
       - "5000:5000"
+    depends_on:
+      - postgres_db
 
-    volumes:
-      - mlflow_data:/mlflow
-
-    command: >
-      sh -c "
-      mkdir -p /mlflow &&
-      mlflow server
-      --backend-store-uri sqlite:////mlflow/mlflow.db
-      --default-artifact-root file:/mlflow/mlruns
-      --host 0.0.0.0
-      --port 5000
-      --workers 1
-      "
-
-    # ❌ REMOVE MEMORY LIMIT (IMPORTANT)
-    # deploy: REMOVED
-
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000')"]
-      interval: 20s
-      timeout: 5s
-      retries: 5
-
-  # ==========================
-  # FASTAPI SERVICE
-  # ==========================
-  api:
+  segmentation_api:
     build:
       context: .
       dockerfile: Dockerfile.api
     container_name: segmentation_api
     restart: always
+    env_file: .env
     ports:
       - "8000:8000"
-
     depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
-      mlflow:
-        condition: service_started   # ✅ NOT health (important fix)
+      - postgres_db
+      - redis_cache
+      - mlflow_server
 
-    environment:
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/customer_db
-      REDIS_HOST: redis
-      MLFLOW_TRACKING_URI: http://mlflow:5000
-
-    volumes:
-      - ./models:/app/models
-      - ./data:/app/data
-
-    stop_grace_period: 10s
-
-  # ==========================
-  # STREAMLIT DASHBOARD
-  # ==========================
-  streamlit:
+  segmentation_dashboard:
     build:
       context: .
       dockerfile: Dockerfile.streamlit
     container_name: segmentation_dashboard
     restart: always
+    env_file: .env
     ports:
       - "8501:8501"
-
     depends_on:
-      - api
+      - segmentation_api
 
-    environment:
-      API_URL: http://api:8000
-      MLFLOW_TRACKING_URI: http://mlflow:5000
-
-    stop_grace_period: 10s
-
-
-# ==========================
-# VOLUMES
-# ==========================
 volumes:
   postgres_data:
-  mlflow_data:
+  mongo_data:
